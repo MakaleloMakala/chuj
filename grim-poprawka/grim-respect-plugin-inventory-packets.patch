@@ -1,0 +1,215 @@
+From 835027bb788aba25dd14d27ebfd9df275d5c2589 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Thu, 17 Dec 2026 00:33:04 +0000
+Subject: [PATCH] Don't resend inventory when the slot came from a server
+ packet edited by another plugin
+
+Adds config option respect-plugin-inventory-packets (default true).
+---
+ .../java/ac/grim/grimac/player/GrimPlayer.java    |  2 ++
+ .../grimac/utils/inventory/InventoryStorage.java  |  7 +++++++
+ .../ac/grim/grimac/utils/inventory/slot/Slot.java |  8 ++++++++
+ .../utils/latency/CompensatedInventory.java       | 11 ++++++-----
+ .../lists/CorrectingPlayerInventoryStorage.java   | 15 +++++++++++++++
+ common/src/main/resources/config/en.yml           |  7 +++++++
+ common/src/main/resources/config/pl.yml           |  7 +++++++
+ 7 files changed, 52 insertions(+), 5 deletions(-)
+
+diff --git a/common/src/main/java/ac/grim/grimac/player/GrimPlayer.java b/common/src/main/java/ac/grim/grimac/player/GrimPlayer.java
+index 09c9c28f9..d8ab8e9e8 100644
+--- a/common/src/main/java/ac/grim/grimac/player/GrimPlayer.java
++++ b/common/src/main/java/ac/grim/grimac/player/GrimPlayer.java
+@@ -279,6 +279,7 @@ public class GrimPlayer implements GrimUser {
+     @Getter private boolean resetItemUsageOnItemUpdate;
+     @Getter private boolean resetItemUsageOnSlotChange;
+     @Getter private boolean resetItemUsageOnItemUse;
++    @Getter private boolean respectPluginInventoryPackets = true;
+     // end config
+     public boolean noModifyPacketPermission;
+     public boolean noSetbackPermission;
+@@ -1048,6 +1049,7 @@ public class GrimPlayer implements GrimUser {
+         resetItemUsageOnItemUpdate = config.getBooleanElse("reset-item-usage-on-item-update", true);
+         resetItemUsageOnSlotChange = config.getBooleanElse("reset-item-usage-on-slot-change", true);
+         resetItemUsageOnItemUse = config.getBooleanElse("reset-item-usage-on-item-use", true);
++        respectPluginInventoryPackets = config.getBooleanElse("respect-plugin-inventory-packets", true);
+         // reload all checks
+         checkManager.reload();
+         // reload punishment manager
+diff --git a/common/src/main/java/ac/grim/grimac/utils/inventory/InventoryStorage.java b/common/src/main/java/ac/grim/grimac/utils/inventory/InventoryStorage.java
+index d91471a06..ef0092d75 100644
+--- a/common/src/main/java/ac/grim/grimac/utils/inventory/InventoryStorage.java
++++ b/common/src/main/java/ac/grim/grimac/utils/inventory/InventoryStorage.java
+@@ -21,6 +21,13 @@ public class InventoryStorage {
+         items[item] = stack == null ? ItemStack.EMPTY : stack;
+     }
+ 
++    /**
++     * Called after a slot was set from a packet the server sent to the client.
++     * The packet may have been edited by another plugin before Grim read it.
++     */
++    public void markSetByServerPacket(int slot) {
++    }
++
+     public ItemStack getItem(int index) {
+         return items[index];
+     }
+diff --git a/common/src/main/java/ac/grim/grimac/utils/inventory/slot/Slot.java b/common/src/main/java/ac/grim/grimac/utils/inventory/slot/Slot.java
+index 9dec7ff31..8cf4296f7 100644
+--- a/common/src/main/java/ac/grim/grimac/utils/inventory/slot/Slot.java
++++ b/common/src/main/java/ac/grim/grimac/utils/inventory/slot/Slot.java
+@@ -32,6 +32,14 @@ public class Slot {
+         container.setItem(inventoryStorageSlot, itemStack);
+     }
+ 
++    /**
++     * Sets the item from a packet the server sent (WINDOW_ITEMS, SET_SLOT, SET_PLAYER_INVENTORY).
++     */
++    public void setFromServerPacket(ItemStack itemStack) {
++        set(itemStack);
++        container.markSetByServerPacket(inventoryStorageSlot);
++    }
++
+     public int getMaxStackSize() {
+         return container.getMaxStackSize();
+     }
+diff --git a/common/src/main/java/ac/grim/grimac/utils/latency/CompensatedInventory.java b/common/src/main/java/ac/grim/grimac/utils/latency/CompensatedInventory.java
+index 2c0f735e5..c66016e22 100644
+--- a/common/src/main/java/ac/grim/grimac/utils/latency/CompensatedInventory.java
++++ b/common/src/main/java/ac/grim/grimac/utils/latency/CompensatedInventory.java
+@@ -389,7 +389,7 @@ public class CompensatedInventory extends GrimProcessor implements PacketReceive
+                 player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+                     if (!isPacketInventoryActive) return;
+                     for (int i = 0; i < slots.size(); i++) {
+-                        inventory.getSlot(i).set(slots.get(i));
++                        inventory.getSlot(i).setFromServerPacket(slots.get(i));
+                     }
+                     if (items.getCarriedItem().isPresent()) {
+                         inventory.setCarried(items.getCarriedItem().get());
+@@ -400,7 +400,7 @@ public class CompensatedInventory extends GrimProcessor implements PacketReceive
+                     if (!isPacketInventoryActive) return;
+                     if (items.getWindowId() == openWindowID) {
+                         for (int i = 0; i < slots.size(); i++) {
+-                            menu.getSlot(i).set(slots.get(i));
++                            menu.getSlot(i).setFromServerPacket(slots.get(i));
+                         }
+                     }
+                     if (items.getCarriedItem().isPresent()) {
+@@ -427,7 +427,7 @@ public class CompensatedInventory extends GrimProcessor implements PacketReceive
+ 
+             player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
+                 if (!isPacketInventoryActive) return;
+-                inventory.getSlot(slotID).set(item);
++                inventory.getSlot(slotID).setFromServerPacket(item);
+             });
+         }
+ 
+@@ -458,16 +458,17 @@ public class CompensatedInventory extends GrimProcessor implements PacketReceive
+                 } else if (inventoryID == -2) { // Direct inventory change (only applied if valid slot)
+                     if (inventory.getInventoryStorage().getSize() > slotID && slotID >= 0) {
+                         inventory.getInventoryStorage().setItem(slotID, item);
++                        inventory.getInventoryStorage().markSetByServerPacket(slotID);
+                     }
+                 } else if (inventoryID == 0) { // Player inventory
+                     // This packet can only be used to edit the hotbar and offhand of the player's inventory if
+                     // window ID is set to 0 (slots 36 through 45) if the player is in creative, with their inventory open,
+                     // and not in their survival inventory tab. Otherwise, when window ID is 0, it can edit any slot in the player's inventory.
+                     if (slotID >= 0 && slotID <= 45) {
+-                        inventory.getSlot(slotID).set(item);
++                        inventory.getSlot(slotID).setFromServerPacket(item);
+                     }
+                 } else if (inventoryID == openWindowID) { // Opened inventory (if not valid, client crashes)
+-                    menu.getSlot(slotID).set(item);
++                    menu.getSlot(slotID).setFromServerPacket(item);
+                 }
+             });
+         }
+diff --git a/common/src/main/java/ac/grim/grimac/utils/lists/CorrectingPlayerInventoryStorage.java b/common/src/main/java/ac/grim/grimac/utils/lists/CorrectingPlayerInventoryStorage.java
+index 64e63f725..2c610b723 100644
+--- a/common/src/main/java/ac/grim/grimac/utils/lists/CorrectingPlayerInventoryStorage.java
++++ b/common/src/main/java/ac/grim/grimac/utils/lists/CorrectingPlayerInventoryStorage.java
+@@ -55,6 +55,9 @@ public class CorrectingPlayerInventoryStorage extends InventoryStorage {
+     // A list of predictions the client has made for inventory changes
+     // Remove if the server rejects these changes
+     private final Map<Integer, Integer> pendingFinalizedSlot = new ConcurrentHashMap<>();
++    // Slots whose current value came from a packet the server sent, with no client change since.
++    // The client shows exactly that packet, so a difference from Bukkit means another plugin edited it.
++    private final Set<Integer> slotsSetByServerPacket = ConcurrentHashMap.newKeySet();
+ 
+     public CorrectingPlayerInventoryStorage(GrimPlayer player, int size) {
+         super(size);
+@@ -65,6 +68,7 @@ public class CorrectingPlayerInventoryStorage extends InventoryStorage {
+     // Required as server now only sends changes if client disagrees with them.
+     public void handleClientClaimedSlotSet(int slotID) {
+         if (slotID >= 0 && slotID <= Inventory.ITEMS_END) {
++            slotsSetByServerPacket.remove(slotID);
+             pendingFinalizedSlot.put(slotID, GrimAPI.INSTANCE.getTickManager().currentTick + 5);
+         }
+     }
+@@ -75,10 +79,18 @@ public class CorrectingPlayerInventoryStorage extends InventoryStorage {
+         }
+     }
+ 
++    @Override
++    public void markSetByServerPacket(int slot) {
++        if (slot >= 0 && slot < getSize()) {
++            slotsSetByServerPacket.add(slot);
++        }
++    }
++
+     // This is more meant for pre-1.17 clients, but mojang fucked up netcode AGAIN in 1.17, so
+     // we must use this for 1.17 clients as well... at least you tried Mojang.
+     @Override
+     public void setItem(int item, ItemStack stack) {
++        slotsSetByServerPacket.remove(item);
+         // If there is a more recent change to this one, don't override it
+         int finalTransaction = serverIsCurrentlyProcessingThesePredictions.getOrDefault(item, -1);
+ 
+@@ -121,6 +133,9 @@ public class CorrectingPlayerInventoryStorage extends InventoryStorage {
+             ItemStack serverside = player.platformPlayer.getInventory().getStack(bukkitSlot, slot);
+ 
+             if (existing.getType() != serverside.getType() || existing.getAmount() != serverside.getAmount()) {
++                // The client shows what the server's own packet said, edited by another plugin
++                // (e.g. ExcellentShop's barriers in the sell menu). A resend would undo that plugin's change.
++                if (player.isRespectPluginInventoryPackets() && slotsSetByServerPacket.contains(slot)) return;
+                 GrimAPI.INSTANCE.getScheduler().getEntityScheduler().execute(player.platformPlayer, GrimAPI.INSTANCE.getGrimPlugin(),
+                         () -> player.platformPlayer.updateInventory(), null, 0);
+                 setItem(slot, serverside);
+diff --git a/common/src/main/resources/config/en.yml b/common/src/main/resources/config/en.yml
+index 3bc16d4f3..238a7e6eb 100644
+--- a/common/src/main/resources/config/en.yml
++++ b/common/src/main/resources/config/en.yml
+@@ -213,6 +213,13 @@ reset-item-usage-on-attack: true
+ reset-item-usage-on-slot-change: true
+ reset-item-usage-on-item-use: true
+ 
++# [Poprawka lokalna] Nie cofaj zmian w ekwipunku, które inne pluginy wprowadziły w pakietach wysyłanych
++# do gracza (np. bariery zamiast niesprzedawalnych itemów w menu sprzedaży ExcellentShop).
++# Grim dalej odczytuje te pakiety i normalnie sprawdza graczy, ale nie wysyła ekwipunku ponownie
++# (updateInventory) tylko dlatego, że w slocie jest inny item niż ten, który serwer ma u siebie.
++# Ustaw false, aby wrócić do oryginalnego zachowania Grima.
++respect-plugin-inventory-packets: true
++
+ # Grim sometimes cancels illegal packets such as with timer, after X packets in a second cancelled, when should
+ # we simply kick the player? This is required as some packet limiters don't count packets cancelled by grim.
+ packet-spam-threshold: 100
+diff --git a/common/src/main/resources/config/pl.yml b/common/src/main/resources/config/pl.yml
+index 2d5a2f326..eb8188592 100644
+--- a/common/src/main/resources/config/pl.yml
++++ b/common/src/main/resources/config/pl.yml
+@@ -213,6 +213,13 @@ reset-item-usage-on-attack: true
+ reset-item-usage-on-slot-change: true
+ reset-item-usage-on-item-use: true
+ 
++# [Poprawka lokalna] Nie cofaj zmian w ekwipunku, które inne pluginy wprowadziły w pakietach wysyłanych
++# do gracza (np. bariery zamiast niesprzedawalnych itemów w menu sprzedaży ExcellentShop).
++# Grim dalej odczytuje te pakiety i normalnie sprawdza graczy, ale nie wysyła ekwipunku ponownie
++# (updateInventory) tylko dlatego, że w slocie jest inny item niż ten, który serwer ma u siebie.
++# Ustaw false, aby wrócić do oryginalnego zachowania Grima.
++respect-plugin-inventory-packets: true
++
+ # Grim czasami anuluje nielegalne pakiety, np. przy użyciu timera. Po anulowaniu X pakietów na sekundę, kiedy powinniśmy
+ # po prostu wyrzucić gracza? Jest to wymagane, ponieważ niektóre limitery pakietów nie liczą pakietów anulowanych przez Grima.
+ packet-spam-threshold: 100
+-- 
+2.43.0
+
